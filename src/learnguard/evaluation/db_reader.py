@@ -73,6 +73,11 @@ class LlmStoreData:
     top_signal_details: dict[
         tuple[str, str, str], tuple[dict[str, Any], ...]
     ] = field(default_factory=dict)
+    # Cùng khóa → context prediction (risk_score, predicted_label, status) để
+    # judge không coi số liệu hệ thống trong brief là bịa (additive).
+    prediction_context: dict[tuple[str, str, str], dict[str, Any]] = field(
+        default_factory=dict,
+    )
 
 
 class LlmStoreReader:
@@ -99,6 +104,7 @@ class LlmStoreReader:
                 briefs = self._fetch_briefs(connection, limit)
                 decisions = self._fetch_decisions(connection)
                 signals, signal_details = self._fetch_top_signals(connection)
+                prediction_context = self._fetch_prediction_context(connection)
         except Exception as exc:
             raise ValueError(
                 f"llm_store_read_failed:{type(exc).__name__}"
@@ -109,6 +115,7 @@ class LlmStoreReader:
             decisions=tuple(decisions),
             top_signals=signals,
             top_signal_details=signal_details,
+            prediction_context=prediction_context,
         )
 
     def _ensure_engine(self) -> Engine:
@@ -227,6 +234,59 @@ class LlmStoreReader:
             details[key] = tuple(items)
         return signals, details
 
+    def _fetch_prediction_context(
+        self, connection: Any,
+    ) -> dict[tuple[str, str, str], dict[str, Any]]:
+        """risk_score/predicted_label/threshold/uncertainty/status mỗi prediction
+        — evidence cho judge.
+
+        Brief tự nhiên nêu điểm rủi ro của sinh viên; nếu judge không được thấy
+        số này trong evidence, judge chấm nghiêm (như GLM) sẽ flags "bịa số
+        liệu" cho phát biểu ĐÚNG → false positive. Context đưa vào để judge
+        xác minh được thay vì đoán.
+        """
+        has_table = bool(connection.execute(text(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = 'public' AND table_name = 'ml_predictions'"
+        )).scalar())
+        if not has_table:
+            return {}
+        has_features = bool(connection.execute(text(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema='public' "
+            "AND table_name='ml_predictions' AND column_name='features_json'"
+        )).scalar())
+        feature_expr = "features_json" if has_features else "NULL"
+        rows = connection.execute(text(
+            "SELECT code_module, code_presentation, student_key, "
+            f"risk_score, predicted_label, threshold, uncertainty, status, {feature_expr} AS features_json "
+            "FROM ml_predictions"
+        )).mappings().all()
+        context: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for row in rows:
+            key = (
+                str(row["code_module"]).strip(),
+                str(row["code_presentation"]).strip(),
+                str(row["student_key"]).strip(),
+            )
+            context[key] = {
+                "risk_score": (
+                    float(row["risk_score"]) if row["risk_score"] is not None else None
+                ),
+                "predicted_label": (
+                    str(row["predicted_label"]).strip()
+                    if row["predicted_label"] is not None else None
+                ),
+                "threshold": (
+                    float(row["threshold"]) if row["threshold"] is not None else None
+                ),
+                "uncertainty": (
+                    float(row["uncertainty"]) if row["uncertainty"] is not None else None
+                ),
+                "status": str(row["status"]).strip() if row["status"] is not None else None,
+                "features": _json_dict(row["features_json"]),
+            }
+        return context
+
     def close(self) -> None:
         if self._engine is not None:
             self._engine.dispose()
@@ -237,3 +297,12 @@ class LlmStoreReader:
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
         self.close()
+
+
+def _json_dict(value):
+    import json
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError):
+        return {}

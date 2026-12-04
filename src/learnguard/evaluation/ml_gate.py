@@ -361,45 +361,29 @@ def _check_shap_additivity(context: ValidationContext, schema_version: str) -> G
 # ---- 5. fairness_slices ------------------------------------------------------
 
 def _check_fairness_slices(context: ValidationContext) -> GateCheck:
-    rows = fairness_slices(
-        context.raw_frame, context.y_true, context.scores, DECISION_THRESHOLD,
-        columns=(FAIRNESS_COLUMN,),
-    )
-    slice_rows = rows[rows["slice"] == FAIRNESS_COLUMN]
-    eligible = slice_rows[~slice_rows["small_sample"]]
-    groups = [
-        {
-            "group": str(row["group"]),
-            "sample_count": int(row["sample_count"]),
-            "positive_count": int(row["positive_count"]),
-            "false_negative_rate": round(float(row["false_negative_rate"]), 4),
-            "positive_prediction_rate": round(float(row["positive_prediction_rate"]), 4),
-            "small_sample": bool(row["small_sample"]),
-        }
-        for _, row in slice_rows.iterrows()
-    ]
-    observed: dict[str, object] = {"column": FAIRNESS_COLUMN, "groups": groups}
-    if eligible.empty:
-        observed["reason"] = "small_sample_all_groups"
-        return GateCheck(
-            "fairness_slices", f"FNR gap giữa nhóm {FAIRNESS_COLUMN}",
-            "skipped", observed, None,
-            "Mọi nhóm quá nhỏ để đo công bằng (dưới MIN_SLICE_ROWS/MIN_SLICE_POSITIVES)",
-        )
-    max_gap = float(eligible["eligible_fnr_gap"].max())
-    observed["max_fnr_gap"] = round(max_gap, 4)
-    if max_gap > THRESHOLDS.fairness_gap_warn:
-        return GateCheck(
-            "fairness_slices", f"FNR gap giữa nhóm {FAIRNESS_COLUMN}",
-            "warn", observed, f"gap ≤ {THRESHOLDS.fairness_gap_warn}",
-            f"FNR gap giữa nhóm {FAIRNESS_COLUMN} = {max_gap:.3f} > "
-            f"{THRESHOLDS.fairness_gap_warn} — rà soát công bằng theo nhóm",
-        )
-    return GateCheck(
-        "fairness_slices", f"FNR gap giữa nhóm {FAIRNESS_COLUMN}",
-        "pass", observed, f"gap ≤ {THRESHOLDS.fairness_gap_warn}",
-        f"FNR gap giữa nhóm {FAIRNESS_COLUMN} = {max_gap:.3f}, trong ngưỡng",
-    )
+    frame = context.raw_frame.copy()
+    for column in ('code_module', 'code_presentation'):
+        if column not in frame:
+            frame[column] = context.keys[column].to_numpy()
+    columns = tuple(c for c in ('gender', 'disability', 'region', 'code_module', 'code_presentation') if c in frame)
+    budget = select_alert_budget_threshold(context.scores, context.keys)
+    policies = {}
+    gaps = []
+    for name, threshold in [('threshold_0_5', DECISION_THRESHOLD), ('top20_budget', budget.threshold)]:
+        rows = fairness_slices(frame, context.y_true, context.scores, threshold, columns=columns)
+        eligible = rows[~rows['small_sample']]
+        gap = float(eligible['eligible_fnr_gap'].max()) if not eligible.empty else None
+        if gap is not None:
+            gaps.append(gap)
+        policies[name] = {'threshold': float(threshold), 'groups': rows.to_dict(orient='records'), 'max_fnr_gap': gap}
+    observed = {'columns': list(columns), 'policies': policies, 'max_fnr_gap': max(gaps) if gaps else None}
+    if not gaps:
+        return GateCheck('fairness_slices', 'FNR gaps by group and decision policy', 'skipped', observed,
+                         None, 'All slices have insufficient sample sizes')
+    status = 'warn' if max(gaps) > THRESHOLDS.fairness_gap_warn else 'pass'
+    return GateCheck('fairness_slices', 'FNR gaps by group and decision policy', status, observed,
+                     f'gap ≤ {THRESHOLDS.fairness_gap_warn}',
+                     f'Max FNR gap={max(gaps):.3f}; inspect module/region and the deployed decision policy')
 
 
 # ---- 6. regression_vs_baseline ----------------------------------------------

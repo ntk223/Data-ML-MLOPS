@@ -26,6 +26,8 @@ from learnguard.evaluation.db_reader import (
 from learnguard.evaluation.llm_gate import (
     CHECK_IDS,
     LlmStoreReader,
+    resolve_judge_base_url,
+    resolve_judge_provider,
     resolve_llm_api_key,
     run_llm_gate,
 )
@@ -33,6 +35,7 @@ from learnguard.evaluation.llm_judge import (
     JUDGE_DEFAULT_MODEL,
     JudgeCallError,
     JudgeVerdict,
+    call_judge_json,
     judge_brief,
 )
 
@@ -690,6 +693,108 @@ def test_judge_brief_http_error_wrapped(monkeypatch):
         judge_brief(_brief(), {"citations": [], "top_signals": ()}, api_key="k")
 
 
+# ---- judge provider openai-compatible (GLM/Viettel, vLLM, ...) -----------------
+
+_SCORES_JSON = json.dumps({
+    "grounded": 4, "useful": 5, "no_fabrication": 5, "clarity": 4,
+    "overall": 4.5, "issues": "",
+})
+
+
+def _openai_response(content: str) -> bytes:
+    return json.dumps({
+        "choices": [{"message": {"content": content}}],
+    }).encode("utf-8")
+
+
+def test_judge_brief_openai_provider_calls_chat_completions(monkeypatch):
+    from learnguard.evaluation import llm_judge as judge_module
+
+    captured: dict[str, Any] = {}
+
+    def fake_urlopen(request: Any, timeout: float) -> _FakeHttpResponse:
+        captured["url"] = request.full_url
+        captured["headers"] = dict(request.header_items())
+        captured["body"] = json.loads(request.data.decode("utf-8"))
+        return _FakeHttpResponse(_openai_response(_SCORES_JSON))
+
+    monkeypatch.setattr(judge_module.urllib.request, "urlopen", fake_urlopen)
+    verdict = judge_brief(
+        _brief(brief_id=9), {"citations": [], "top_signals": ()},
+        api_key="glm-key", model="GLM-5.3", provider="openai",
+        base_url="https://openapi.example.ai/v1",
+    )
+    assert verdict.brief_id == 9
+    assert verdict.grounded == 4 and verdict.overall == 4.5
+    assert captured["url"].startswith("https://openapi.example.ai/v1/chat/completions")
+    header_blob = json.dumps(captured["headers"]).lower()
+    assert "bearer glm-key" in header_blob
+    assert captured["body"]["model"] == "GLM-5.3"
+    # temp=0 gây vòng lặp reasoning trên GLM 5.3 → đường openai dùng 0.3
+    assert captured["body"]["temperature"] == judge_module.JUDGE_OPENAI_TEMPERATURE
+    assert captured["body"]["max_tokens"] == judge_module.JUDGE_OPENAI_MAX_TOKENS
+    assert captured["body"]["response_format"] == {"type": "json_object"}
+    assert captured["body"]["messages"][0]["role"] == "user"
+
+
+def test_judge_brief_openai_strips_code_fences(monkeypatch):
+    from learnguard.evaluation import llm_judge as judge_module
+
+    fenced = "```json\n" + _SCORES_JSON + "\n```"
+    monkeypatch.setattr(
+        judge_module.urllib.request, "urlopen",
+        lambda request, timeout: _FakeHttpResponse(_openai_response(fenced)),
+    )
+    verdict = judge_brief(
+        _brief(), {"citations": [], "top_signals": ()},
+        api_key="k", model="m", provider="openai", base_url="https://x/v1",
+    )
+    assert verdict.clarity == 4
+
+
+def test_judge_brief_openai_missing_base_url_fails_fast(monkeypatch):
+    with pytest.raises(JudgeCallError, match="judge_base_url_missing"):
+        call_judge_json("p", "k", model="m", provider="openai", base_url="")
+
+
+def test_judge_provider_unknown_rejected():
+    with pytest.raises(JudgeCallError, match="judge_provider_unknown"):
+        call_judge_json("p", "k", model="m", provider="azure", base_url="https://x")
+
+
+def test_resolve_judge_provider_and_base_url(monkeypatch):
+    monkeypatch.delenv("JUDGE_PROVIDER", raising=False)
+    monkeypatch.delenv("JUDGE_BASE_URL", raising=False)
+    assert resolve_judge_provider(None) == "gemini"  # mặc định
+    assert resolve_judge_base_url(None) == ""
+    monkeypatch.setenv("JUDGE_PROVIDER", "openai")
+    monkeypatch.setenv("JUDGE_BASE_URL", "https://openapi.example.ai/v1")
+    assert resolve_judge_provider(None) == "openai"
+    assert resolve_judge_base_url(None) == "https://openapi.example.ai/v1"
+    # flag ưu tiên hơn env
+    assert resolve_judge_provider("gemini") == "gemini"
+    assert resolve_judge_base_url("https://other/v2") == "https://other/v2"
+    with pytest.raises(ValueError, match="judge_provider_invalid"):
+        resolve_judge_provider("azure")
+
+
+def test_resolve_judge_model(monkeypatch):
+    monkeypatch.delenv("JUDGE_MODEL", raising=False)
+    from learnguard.evaluation.llm_gate import resolve_judge_model
+    assert resolve_judge_model(None) == JUDGE_DEFAULT_MODEL
+    monkeypatch.setenv("JUDGE_MODEL", "zai-org/GLM-5.3-Flash")
+    assert resolve_judge_model(None) == "zai-org/GLM-5.3-Flash"
+    assert resolve_judge_model("other-model") == "other-model"  # flag ưu tiên
+
+
+def test_judge_api_key_prefers_judge_api_key_env(monkeypatch):
+    monkeypatch.setenv("JUDGE_API_KEY", "glm-key")
+    monkeypatch.setenv("LLM_API_KEY", "gemini-key")
+    assert resolve_llm_api_key(None) == "glm-key"
+    monkeypatch.delenv("JUDGE_API_KEY")
+    assert resolve_llm_api_key(None) == "gemini-key"
+
+
 # ---- publish + CLI -----------------------------------------------------------------
 
 def test_publish_llm_scorecard_and_cli_evaluate_llm(tmp_path, monkeypatch):
@@ -723,7 +828,7 @@ def test_cli_evaluate_llm_without_dsn_skips(tmp_path, monkeypatch):
     exit_code = main([
         "evaluate", "llm", "--artifacts-dir", str(tmp_path), "--run-id", "eval-llm-nodsn",
     ])
-    assert exit_code == 0
+    assert exit_code == 2
     published = json.loads(
         (tmp_path / "evaluations" / "eval-llm-nodsn" / "eval_llm.json").read_text()
     )
@@ -740,8 +845,11 @@ def test_real_postgres_read_only_gate():
         pytest.skip("postgres unavailable")
     finally:
         reader.close()
-    card = run_llm_gate(PG_DSN, "eval-llm-real", limit=5000)
+    card = run_llm_gate(PG_DSN, "eval-llm-real", limit=5000, judge_sample=0)
     assert card.subject == "llm"
     assert tuple(check.id for check in card.checks) == CHECK_IDS
     assert _check(card, "llm_store_reachable").status == "pass"
-    assert _check(card, "call_success_rate").observed["total_calls"] == len(data.llm_calls)
+    if data.llm_calls:
+        assert _check(card, "call_success_rate").observed["total_calls"] == len(data.llm_calls)
+    else:
+        assert _check(card, "call_success_rate").status == 'skipped'

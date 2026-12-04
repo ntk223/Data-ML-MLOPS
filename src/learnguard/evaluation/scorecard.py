@@ -90,6 +90,8 @@ class Scorecard:
             return "fail"
         if any(check.status == "warn" for check in self.checks):
             return "warn"
+        if not self.checks or all(check.status == "skipped" for check in self.checks):
+            return "skipped"
         return "pass"
 
     def to_dict(self) -> dict[str, object]:
@@ -116,6 +118,7 @@ class Scorecard:
 
 def publish_evaluation_run(
     artifacts_dir: Path | str, run_id: str, scorecards: list[Scorecard],
+    *, evaluations_dir: Path | str | None = None,
 ) -> Path:
     """Publish ATOMIC một hoặc nhiều scorecard vào `evaluations/<run-id>/`.
 
@@ -129,7 +132,7 @@ def publish_evaluation_run(
     subjects = [card.subject for card in scorecards]
     if len(set(subjects)) != len(subjects):
         raise ValueError(f"evaluation_duplicate_subject:{','.join(subjects)}")
-    root = Path(artifacts_dir) / EVALUATIONS_DIRNAME
+    root = Path(evaluations_dir) if evaluations_dir is not None else Path(artifacts_dir) / EVALUATIONS_DIRNAME
     target = root / run_id
     if target.exists():
         raise FileExistsError(f"evaluation_run_id_exists:{run_id}")
@@ -153,7 +156,7 @@ def publish_evaluation_run(
         }
         manifest_path = staging / MANIFEST_FILENAME
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-        worst = max((card.worst_status() for card in scorecards), key=lambda s: ("pass", "warn", "fail").index(s))
+        worst = max((card.worst_status() for card in scorecards), key=lambda s: ("pass", "skipped", "warn", "fail").index(s))
         (staging / SUCCESS_FILENAME).write_text(json.dumps({
             "schema_version": EVAL_SCHEMA_VERSION,
             "run_id": run_id,
@@ -184,7 +187,9 @@ def format_summary(card: Scorecard) -> str:
 
 def evaluate_exit_code(scorecards: list[Scorecard]) -> int:
     """0 khi không check nào FAIL; 1 khi ≥1 FAIL. WARN không fail."""
-    return 1 if any(card.has_failure() for card in scorecards) else 0
+    if any(card.has_failure() for card in scorecards):
+        return 1
+    return 2 if not scorecards or any(card.worst_status() == "skipped" for card in scorecards) else 0
 
 
 def _jsonable(value: object) -> object:

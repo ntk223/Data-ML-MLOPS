@@ -27,6 +27,8 @@ import numpy as np
 from learnguard.evaluation.db_reader import BriefRow, LlmStoreData, LlmStoreReader
 from learnguard.evaluation.llm_judge import (
     JUDGE_DEFAULT_MODEL,
+    JUDGE_PROVIDER_GEMINI,
+    JUDGE_PROVIDERS,
     JudgeVerdict,
     judge_brief,
 )
@@ -36,7 +38,10 @@ from learnguard.ml.preprocessing import _validate_run_id
 DEFAULT_SCAN_LIMIT = 5000
 DEFAULT_JUDGE_SAMPLE = 10
 DSN_ENV_VAR = "LEARNGUARD_PG_DSN"
-LLM_API_KEY_ENV_VARS: tuple[str, ...] = ("LLM_API_KEY", "GEMINI_API_KEY")
+LLM_API_KEY_ENV_VARS: tuple[str, ...] = ("JUDGE_API_KEY", "LLM_API_KEY", "GEMINI_API_KEY")
+JUDGE_PROVIDER_ENV_VAR = "JUDGE_PROVIDER"
+JUDGE_BASE_URL_ENV_VAR = "JUDGE_BASE_URL"
+JUDGE_MODEL_ENV_VAR = "JUDGE_MODEL"
 
 REQUIRED_CONTENT_FIELDS: tuple[str, ...] = (
     "summary", "reasons", "support_suggestions", "limitations",
@@ -56,7 +61,7 @@ CHECK_NAMES: dict[str, str] = {
     "cost_budget": "Chi phí trung bình mỗi call trong ngân sách",
     "format_compliance": "Brief đủ 4 trường nội dung theo hợp đồng",
     "fallback_rate": "Tỉ lệ brief generation_status == 'generated'",
-    "grounding": "Citations của brief ⊆ top_signals của prediction cùng khóa",
+    "grounding": "Citations khớp canonical IDs trong evidence của prediction cùng khóa",
     "advisor_feedback": "Phản hồi advisor (accept/reject/edited)",
     "judge_quality": "LLM-as-judge: Gemini chấm chất lượng nội dung brief theo rubric",
 }
@@ -100,9 +105,9 @@ def resolve_pg_dsn(flag_value: str | None, environ: dict[str, str] | None = None
 
 
 def resolve_llm_api_key(flag_value: str | None, environ: dict[str, str] | None = None) -> str:
-    """API key judge: `--llm-api-key` ưu tiên, fallback env `LLM_API_KEY` rồi
-    `GEMINI_API_KEY`; rỗng = chưa cấu hình → check judge_quality SKIPPED.
-    Key không bao giờ được ghi vào scorecard hay log."""
+    """API key judge: `--llm-api-key` ưu tiên, fallback env `JUDGE_API_KEY` rồi
+    `LLM_API_KEY` rồi `GEMINI_API_KEY`; rỗng = chưa cấu hình → check
+    judge_quality SKIPPED. Key không bao giờ được ghi vào scorecard hay log."""
     env = os.environ if environ is None else environ
     if flag_value:
         return flag_value
@@ -113,6 +118,34 @@ def resolve_llm_api_key(flag_value: str | None, environ: dict[str, str] | None =
     return ""
 
 
+def resolve_judge_provider(flag_value: str | None, environ: dict[str, str] | None = None) -> str:
+    """Provider judge: `--judge-provider` ưu tiên, fallback env `JUDGE_PROVIDER`,
+    mặc định "gemini". Giá trị lạ → ValueError (fail fast trước khi chạy gate)."""
+    env = os.environ if environ is None else environ
+    provider = flag_value or env.get(JUDGE_PROVIDER_ENV_VAR, "") or JUDGE_PROVIDER_GEMINI
+    if provider not in JUDGE_PROVIDERS:
+        raise ValueError(
+            f"evaluation_judge_provider_invalid:{provider}:"
+            f"{'|'.join(JUDGE_PROVIDERS)}"
+        )
+    return provider
+
+
+def resolve_judge_base_url(flag_value: str | None, environ: dict[str, str] | None = None) -> str:
+    """Base URL endpoint OpenAI-compatible: `--judge-base-url` ưu tiên, fallback
+    env `JUDGE_BASE_URL`; rỗng = dùng mặc định (Gemini không cần base URL)."""
+    env = os.environ if environ is None else environ
+    return flag_value or env.get(JUDGE_BASE_URL_ENV_VAR, "")
+
+
+def resolve_judge_model(flag_value: str | None, environ: dict[str, str] | None = None) -> str:
+    """Model judge: `--judge-model` ưu tiên, fallback env `JUDGE_MODEL`, cuối
+    cùng `JUDGE_DEFAULT_MODEL`. Cho phép đổi model (vd GLM) qua env khi gate
+    được chạy từ subprocess không truyền flag."""
+    env = os.environ if environ is None else environ
+    return flag_value or env.get(JUDGE_MODEL_ENV_VAR, "") or JUDGE_DEFAULT_MODEL
+
+
 def run_llm_gate(
     dsn: str,
     run_id: str,
@@ -121,22 +154,28 @@ def run_llm_gate(
     judge_sample: int = DEFAULT_JUDGE_SAMPLE,
     llm_api_key: str | None = None,
     judge_model: str | None = None,
+    judge_provider: str | None = None,
+    judge_base_url: str | None = None,
     judge_fn: JudgeFn | None = None,
 ) -> Scorecard:
     """Chạy 9 check LLM gate và trả về `Scorecard` subject="llm".
 
     `reader` cho phép tiêm reader giả trong test; None = đọc PostgreSQL thật
     qua `dsn` (dsn rỗng → mọi check skipped). `judge_fn` tiêm judge giả
-    (brief, evidence) -> JudgeVerdict; None = gọi Gemini thật qua
-    `evaluation/llm_judge.py` khi có `llm_api_key`. Key không bao giờ nằm
-    trong scorecard — chỉ `judge_model` + số call.
+    (brief, evidence) -> JudgeVerdict; None = gọi LLM thật qua
+    `evaluation/llm_judge.py` khi có `llm_api_key` — provider chọn qua
+    `--judge-provider` / env `JUDGE_PROVIDER` (gemini mặc định, openai =
+    mọi endpoint OpenAI-compatible cần `JUDGE_BASE_URL`). Key không bao giờ
+    nằm trong scorecard — chỉ `judge_model` + provider + số call.
     """
     run_id = _validate_run_id(run_id)
     if limit < 1:
         raise ValueError(f"evaluation_llm_limit_invalid:{limit}")
     if judge_sample < 0:
         raise ValueError(f"evaluation_llm_judge_sample_invalid:{judge_sample}")
-    resolved_model = judge_model or JUDGE_DEFAULT_MODEL
+    resolved_model = resolve_judge_model(judge_model)
+    resolved_provider = resolve_judge_provider(judge_provider)
+    resolved_base_url = resolve_judge_base_url(judge_base_url)
     card = Scorecard(
         run_id=run_id,
         subject="llm",
@@ -145,6 +184,8 @@ def run_llm_gate(
             "limit": str(limit),
             "judge_sample": str(judge_sample),
             "judge_model": resolved_model,
+            "judge_provider": resolved_provider,
+            "judge_base_url": resolved_base_url or None,
         },
     )
     if reader is None and not dsn:
@@ -182,6 +223,8 @@ def run_llm_gate(
         judge_model=resolved_model,
         judge_sample=judge_sample,
         judge_fn=judge_fn,
+        judge_provider=resolved_provider,
+        judge_base_url=resolved_base_url,
     ))
     return card
 
@@ -444,11 +487,12 @@ def _check_grounding(data: LlmStoreData) -> GateCheck:
             continue
         matched += 1
         cited = {
-            str(item.get("feature_name"))
+            str(item.get("raw_feature_name") or item.get("feature_name"))
             for item in brief.citations
             if isinstance(item, dict) and item.get("feature_name")
         }
-        unknown = sorted(cited - set(signals))
+        allowed = set(signals) | set(data.prediction_context.get(key, {}).get("features", {}))
+        unknown = sorted(cited - allowed)
         if unknown:
             violations.append({
                 "brief_id": brief.brief_id,
@@ -468,7 +512,7 @@ def _check_grounding(data: LlmStoreData) -> GateCheck:
         return GateCheck(
             "grounding", CHECK_NAMES["grounding"],
             "fail", observed, f"tỉ lệ brief vi phạm ≤ {THRESHOLDS.grounding_fail}",
-            f"{len(violations)}/{total} brief cite feature ngoài top_signals "
+            f"{len(violations)}/{total} brief cite feature ngoài evidence "
             f"(> {THRESHOLDS.grounding_fail:.0%}) — hallucination grounding",
         )
     if violations:
@@ -560,8 +604,10 @@ def _check_judge_quality(
     judge_model: str,
     judge_sample: int,
     judge_fn: JudgeFn | None,
+    judge_provider: str = JUDGE_PROVIDER_GEMINI,
+    judge_base_url: str = "",
 ) -> GateCheck:
-    """Chấm tối đa `judge_sample` brief mới nhất bằng Gemini theo rubric 4 tiêu chí.
+    """Chấm tối đa `judge_sample` brief mới nhất bằng LLM theo rubric 4 tiêu chí.
 
     SKIPPED khi --judge-sample 0 / không API key / không brief. Call lỗi
     (network/parse) → brief bỏ qua; > 50% call lỗi → WARN (lỗi hạ tầng, không
@@ -590,6 +636,7 @@ def _check_judge_quality(
         def judge_fn(brief: BriefRow, evidence: dict[str, Any]) -> JudgeVerdict:
             return judge_brief(
                 brief, evidence, api_key=api_key, model=judge_model,
+                provider=judge_provider, base_url=judge_base_url,
             )
 
     verdicts: list[JudgeVerdict] = []
@@ -600,6 +647,7 @@ def _check_judge_quality(
         evidence = {
             "citations": brief.citations,
             "top_signals": data.top_signal_details.get(key, ()),
+            "prediction_context": data.prediction_context.get(key, {}),
         }
         try:
             verdicts.append(judge_fn(brief, evidence))
@@ -611,6 +659,7 @@ def _check_judge_quality(
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     return _judge_quality_gate_check(
         sampled, verdicts, errors, elapsed_ms, judge_model, judge_sample,
+        judge_provider=judge_provider,
     )
 
 
@@ -621,9 +670,11 @@ def _judge_quality_gate_check(
     elapsed_ms: float,
     judge_model: str,
     judge_sample: int,
+    judge_provider: str = JUDGE_PROVIDER_GEMINI,
 ) -> GateCheck:
     observed: dict[str, object] = {
         "judge_model": judge_model,
+        "judge_provider": judge_provider,
         "judge_sample": judge_sample,
         "n_sampled": len(sampled),
         "n_judged": len(verdicts),

@@ -48,7 +48,7 @@ python -m venv .venv
 
 Dependencies runtime nằm trong `requirements.txt` (pandas, pyarrow); công cụ notebook/EDA nằm trong `requirements-dev.txt`. Notebook EDA: [`notebooks/01_oulad_eda.ipynb`](notebooks/01_oulad_eda.ipynb).
 
-Python package metadata is in [`pyproject.toml`](pyproject.toml). Setup and run commands will be added as the TODO stages are implemented. No Docker Compose or production pipeline is included at this scaffold stage.
+Python package metadata is in [`pyproject.toml`](pyproject.toml). A reproducible validation demo pipeline is available via `python -m learnguard.pipeline`; see [pipeline updates](docs/IMPROVEMENTS.md). Production scoring still follows the verified release/governance runbook.
 
 ## Logistic Regression baseline
 

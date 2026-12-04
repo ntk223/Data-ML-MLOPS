@@ -220,7 +220,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     eval_llm.add_argument(
         "--judge-model", default=None,
-        help="model Gemini làm judge (default: gemini-3.1-flash-lite)",
+        help="model làm judge (default: gemini-3.1-flash-lite)",
+    )
+    eval_llm.add_argument(
+        "--judge-provider", default=None,
+        help="provider judge: gemini (mặc định) hoặc openai — mọi endpoint "
+             "OpenAI-compatible (GLM/Viettel, OpenAI, vLLM...); falls back to "
+             "env JUDGE_PROVIDER",
+    )
+    eval_llm.add_argument(
+        "--judge-base-url", default=None,
+        help="base URL endpoint OpenAI-compatible cho provider openai "
+             "(vd https://host/v1; falls back to env JUDGE_BASE_URL)",
     )
 
     eval_all = eval_commands.add_parser("all", help="Gate 1+2+3 — data + ml + llm cùng run-id")
@@ -252,8 +263,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     eval_all.add_argument(
         "--judge-model", default=None,
-        help="pass-through LLM gate: model Gemini làm judge",
+        help="pass-through LLM gate: model làm judge",
     )
+    eval_all.add_argument(
+        "--judge-provider", default=None,
+        help="pass-through LLM gate: gemini (mặc định) hoặc openai "
+             "(OpenAI-compatible; falls back to env JUDGE_PROVIDER)",
+    )
+    eval_all.add_argument(
+        "--judge-base-url", default=None,
+        help="pass-through LLM gate: base URL OpenAI-compatible cho provider "
+             "openai (falls back to env JUDGE_BASE_URL)",
+    )
+    for command_parser in (eval_data, eval_ml, eval_llm, eval_all):
+        command_parser.add_argument('--evaluations-dir', type=Path, default=None,
+                                    help='explicit output directory for published scorecards')
     return parser
 
 
@@ -492,6 +516,8 @@ def _run_evaluate(args: argparse.Namespace) -> int:
             judge_sample=args.judge_sample,
             llm_api_key=args.llm_api_key,
             judge_model=args.judge_model,
+            judge_provider=args.judge_provider,
+            judge_base_url=args.judge_base_url,
         )]
     else:  # eval_command == "all"
         model_dir, preprocessing_dir = _require_ml_inputs(args)
@@ -511,9 +537,11 @@ def _run_evaluate(args: argparse.Namespace) -> int:
                 judge_sample=args.judge_sample,
                 llm_api_key=args.llm_api_key,
                 judge_model=args.judge_model,
+                judge_provider=args.judge_provider,
+                judge_base_url=args.judge_base_url,
             ),
         ]
-    run_dir = publish_evaluation_run(args.artifacts_dir, run_id, scorecards)
+    run_dir = publish_evaluation_run(args.artifacts_dir, run_id, scorecards, evaluations_dir=args.evaluations_dir)
     for card in scorecards:
         print(format_summary(card))
     total: dict[str, int] = {}
