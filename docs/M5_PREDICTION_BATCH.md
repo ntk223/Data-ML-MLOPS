@@ -86,3 +86,13 @@ ORDER BY uncertainty DESC;
 ```
 
 > **Điều backend phải cập nhật trong DB_CONTRACT.md:** §2 (bỏ PredictionBatchImportService, chuyển sang đọc `ml_predictions`), §6.4 (thay bảng `predictions` bằng contract bảng `ml_predictions` ở trên), Gap 1/2 (bỏ — không còn import). `student_key` §9 giữ nguyên — công thức ở §2 dưới đây vẫn cần cho backend join về SV thật.
+
+## Serving theo yêu cầu cố vấn (04/12/2026)
+
+`python -m learnguard.ml.rescore` nhận JSON khóa giả danh/split/ngưỡng/ngày cắt
+qua stdin, dùng model adapter và bộ xử lý đã lưu để tính một hồ sơ, trả JSON
+qua stdout. Không ghi DB, không huấn luyện, không trả ID gốc/biến nhân khẩu.
+`--training-snapshot` xác minh model/bộ xử lý gốc; `--snapshot` là dữ liệu phục
+vụ đã kiểm tra, cùng mốc ngày 27. Dấu hiệu giải thích dùng cùng phương thức với
+batch scoring. Backend xác nhận và lưu có lịch sử qua ngoại lệ hẹp trong
+`backend/docs/PREDICTION_REFRESH.md`; pipeline vẫn sở hữu schema ml_predictions.

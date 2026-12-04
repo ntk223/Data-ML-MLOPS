@@ -15,3 +15,16 @@ Evaluation: canonical citation được đọc từ raw_feature_name nếu có, 
 CI dùng schema DB riêng và fixture synthetic; không có raw OULAD trong Git. Bộ test PostgreSQL reader tắt judge bằng judge_sample=0 để không gọi provider bên ngoài. Artifact benchmark/holdout đã có vẫn phải được mô tả đúng lịch sử sử dụng, không coi validation benchmark mới là test độc lập.
 
 Fairness gate đo theo gender/disability/region/module/presentation ở cả ngưỡng 0,5 và top-20% validation, báo WARN theo chênh lệch FNR lớn nhất trong các slice đủ mẫu. Điều này không phải kết luận nguyên nhân hoặc phân biệt đối xử; cần người phân tích xem thêm case mix.
+
+## Suy luận lại một hồ sơ theo yêu cầu
+
+Đã bổ sung worker `learnguard.ml.rescore`: nhận khóa giả danh và ngưỡng hiện
+hành từ backend, đọc dữ liệu phục vụ ngày 27, xác minh model/preprocessor bằng
+snapshot huấn luyện gốc rồi dự đoán và giải thích một dòng. Không train lại,
+không fit lại bộ xử lý, không ghi DB hay gọi LLM. Đầu ra giữ sáu thống kê học
+tập được phép xuất và tối đa năm tín hiệu theo cùng cách với batch scoring.
+
+Ba kiểm thử local với artifact XGBoost đã đạt: kết quả xác định, loại mốc ngày
+sai/hồ sơ không có/ngưỡng không hợp lệ, và nhận đặc trưng phục vụ cập nhật trong
+khi giữ nguyên model. Xem `tests/test_rescore.py` và hợp đồng bổ sung M5. Việc
+lưu sau xác nhận thuộc backend, với lịch sử và khóa giao dịch trong bảng riêng.

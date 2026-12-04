@@ -91,3 +91,13 @@ other platforms install the regular `xgboost` distribution.
 See [`docs/M4_XGBOOST.md`](docs/M4_XGBOOST.md) for the complete workflow and
 [`docs/MODEL_BENCHMARK_COMPARISON.md`](docs/MODEL_BENCHMARK_COMPARISON.md) for
 the reproducible Logistic/Random Forest B/XGBoost comparison.
+
+## Single-profile ML refresh
+
+The command `python -m learnguard.ml.rescore` (with `--snapshot`, `--training-snapshot`,
+`--model-dir` and `--preprocessing-dir`) accepts a JSON profile reference on stdin and returns one prediction on stdout.
+It uses the same scoring adapter, review-state rules and explanation path as
+batch inference, without training or database writes. Both snapshots must use
+cutoff day 27; the training snapshot verifies model provenance while the serving
+snapshot supplies current features. See [M5 serving contract](docs/M5_PREDICTION_BATCH.md#serving-theo-yêu-cầu-cố-vấn-04122026)
+and the backend `docs/PREDICTION_REFRESH.md` in the adjacent repository.
