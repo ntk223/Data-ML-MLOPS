@@ -63,6 +63,16 @@ SPLIT_RULES: dict[str, str] = {
 
 KEYS = ("code_module", "code_presentation", "id_student")
 
+# Facts shown to advisors only, never model inputs. They live in a sidecar file
+# so the snapshot bytes, its version, the ledger and every model hash are unchanged.
+DISPLAY_FACT_COLUMNS: tuple[str, ...] = ("n_clicks_last_14d",)
+RECENT_WINDOW_DAYS = 14
+
+
+def display_facts_path(snapshot_path: Path | str) -> Path:
+    path = Path(snapshot_path)
+    return path.parent / f"{path.stem}.display_facts.parquet"
+
 
 @dataclass
 class AsOfLedger:
@@ -254,6 +264,9 @@ class PointInTimeFeatureBuilder:
         )
         ledger_path = output_path.parent / (output_path.stem + ".ledger.json")
         ledger_path.write_text(json.dumps(asdict(ledger), indent=2))
+        _display_facts(snapshot, tables["studentVle"], cutoff_day).assign(
+            snapshot_version=version
+        ).to_parquet(display_facts_path(output_path), index=False)
 
         insufficient = int(snapshot["insufficient_data"].sum())
         return FeatureSnapshotResult(
@@ -264,6 +277,19 @@ class PointInTimeFeatureBuilder:
             insufficient_data_count=insufficient,
             cohort_exclusions=getattr(self, "_cohort_exclusions", {}),
         )
+
+
+def _display_facts(snapshot: pd.DataFrame, vle: pd.DataFrame, cutoff_day: int) -> pd.DataFrame:
+    """Clicks in the RECENT_WINDOW_DAYS course days ending at the cutoff (inclusive)."""
+    first_day = cutoff_day - RECENT_WINDOW_DAYS + 1
+    recent = (
+        vle[vle["date"].between(first_day, cutoff_day)]
+        .groupby(list(KEYS), as_index=False)["sum_click"].sum()
+        .rename(columns={"sum_click": "n_clicks_last_14d"})
+    )
+    facts = snapshot[list(KEYS)].merge(recent, on=list(KEYS), how="left", validate="one_to_one")
+    facts["n_clicks_last_14d"] = facts["n_clicks_last_14d"].fillna(0)
+    return facts
 
 
 def _sha256_file(path: Path) -> str:

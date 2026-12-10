@@ -22,8 +22,10 @@ from learnguard.data.loading import load_snapshot_partitions
 from learnguard.evaluation.scorecard import GateCheck, Scorecard
 from learnguard.ml.evaluation import (
     binary_metrics,
+    calibration_bins,
     fairness_slices,
     select_alert_budget_threshold,
+    workload_curve,
 )
 from learnguard.ml.model_interface import (
     MODEL_MANIFEST_FILENAME,
@@ -42,6 +44,11 @@ from learnguard.ml.adapters import SUPPORTED_MODEL_SCHEMAS
 ALERT_BUDGET_FRACTION = 0.20
 FAIRNESS_COLUMN = "gender"
 DECISION_THRESHOLD = 0.5
+# NFR-ML4 six dimensions, then the two columns this gate already reported.
+FAIRNESS_DIMENSIONS = (
+    "gender", "code_module", "age_band", "disability", "imd_band", "highest_education",
+)
+FAIRNESS_COLUMNS = (*FAIRNESS_DIMENSIONS, "region", "code_presentation")
 
 
 @dataclass(frozen=True)
@@ -135,6 +142,8 @@ class ValidationContext:
     scores: np.ndarray
     keys: pd.DataFrame
     raw_frame: pd.DataFrame
+    model_type: str | None = None
+    snapshot_version: str | None = None
 
 
 def _score_validation(
@@ -166,22 +175,23 @@ def _score_validation(
             strict=True,
         )
     ]
-    manifest_schema = ""
+    manifest: dict[str, object] = {}
     try:
         manifest = json.loads(
             (Path(model_artifact_dir) / MODEL_MANIFEST_FILENAME).read_text()
         )
-        manifest_schema = str(manifest.get("schema_version", ""))
     except (OSError, json.JSONDecodeError):
-        manifest_schema = ""
+        manifest = {}
     return ValidationContext(
         model=model,
         model_version=str(model.version),
-        schema_version=manifest_schema,
+        schema_version=str(manifest.get("schema_version", "")),
         y_true=prepared.y.to_numpy(dtype=np.int64),
         scores=scores,
         keys=keys,
         raw_frame=prepared.X,
+        model_type=str(manifest["model_type"]) if manifest.get("model_type") else None,
+        snapshot_version=selected.snapshot_version,
     )
 
 
@@ -260,7 +270,14 @@ def _check_validation_metrics(context: ValidationContext, min_roc_auc: float) ->
         context.y_true, context.scores, context.keys, DECISION_THRESHOLD,
     )
     roc_auc = float(metrics["roc_auc"])
-    observed: dict[str, object] = {"roc_auc": round(roc_auc, 4), "metrics": metrics}
+    observed: dict[str, object] = {
+        "roc_auc": round(roc_auc, 4), "metrics": metrics,
+        # ECE/Brier are tracked (NFR-ML1); no threshold is defined for them.
+        "ece": metrics["ece"], "brier_score": metrics["brier_score"],
+        "calibration_bins": calibration_bins(context.y_true, context.scores),
+        "model_version": context.model_version, "model_type": context.model_type,
+        "snapshot_version": context.snapshot_version,
+    }
     threshold_desc = f"roc_auc ≥ {min_roc_auc} (warn < {THRESHOLDS.roc_auc_warn})"
     if roc_auc < min_roc_auc:
         return GateCheck(
@@ -278,7 +295,7 @@ def _check_validation_metrics(context: ValidationContext, min_roc_auc: float) ->
         "validation_metrics", "Metrics phân loại trên split validation",
         "pass", observed, threshold_desc,
         f"roc_auc={roc_auc:.4f}, pr_auc={float(metrics['pr_auc']):.4f}, "
-        f"brier={float(metrics['brier_score']):.4f}",
+        f"brier={float(metrics['brier_score']):.4f}, ece={float(metrics['ece']):.4f}",
     )
 
 
@@ -298,6 +315,7 @@ def _check_alert_budget(context: ValidationContext) -> GateCheck:
         "precision_at_budget": round(precision, 4),
         "selected_threshold": round(selection.threshold, 6),
         "tie_policy": selection.tie_policy,
+        "workload_curve": workload_curve(context.y_true, context.scores, context.keys),
     }
     if precision < THRESHOLDS.alert_budget_fail:
         return GateCheck(
@@ -365,8 +383,11 @@ def _check_fairness_slices(context: ValidationContext) -> GateCheck:
     for column in ('code_module', 'code_presentation'):
         if column not in frame:
             frame[column] = context.keys[column].to_numpy()
-    columns = tuple(c for c in ('gender', 'disability', 'region', 'code_module', 'code_presentation') if c in frame)
-    budget = select_alert_budget_threshold(context.scores, context.keys)
+    columns = tuple(c for c in FAIRNESS_COLUMNS if c in frame)
+    budget = select_alert_budget_threshold(context.scores, context.keys,
+                                           fraction=ALERT_BUDGET_FRACTION)
+    alerted = np.zeros(len(context.scores), dtype=bool)
+    alerted[budget.ranked_indices] = True
     policies = {}
     gaps = []
     for name, threshold in [('threshold_0_5', DECISION_THRESHOLD), ('top20_budget', budget.threshold)]:
@@ -375,8 +396,10 @@ def _check_fairness_slices(context: ValidationContext) -> GateCheck:
         gap = float(eligible['eligible_fnr_gap'].max()) if not eligible.empty else None
         if gap is not None:
             gaps.append(gap)
-        policies[name] = {'threshold': float(threshold), 'groups': rows.to_dict(orient='records'), 'max_fnr_gap': gap}
-    observed = {'columns': list(columns), 'policies': policies, 'max_fnr_gap': max(gaps) if gaps else None}
+        groups = _describe_groups(rows, frame, context.y_true, alerted)
+        policies[name] = {'threshold': float(threshold), 'groups': groups, 'max_fnr_gap': gap}
+    observed: dict[str, object] = {'columns': list(columns), 'policies': policies, 'max_fnr_gap': max(gaps) if gaps else None}
+    observed['warn_threshold'] = THRESHOLDS.fairness_gap_warn
     if not gaps:
         return GateCheck('fairness_slices', 'FNR gaps by group and decision policy', 'skipped', observed,
                          None, 'All slices have insufficient sample sizes')
@@ -384,6 +407,26 @@ def _check_fairness_slices(context: ValidationContext) -> GateCheck:
     return GateCheck('fairness_slices', 'FNR gaps by group and decision policy', status, observed,
                      f'gap ≤ {THRESHOLDS.fairness_gap_warn}',
                      f'Max FNR gap={max(gaps):.3f}; inspect module/region and the deployed decision policy')
+
+
+def _describe_groups(
+    rows: pd.DataFrame, frame: pd.DataFrame, y_true: np.ndarray, alerted: np.ndarray,
+) -> list[dict[str, object]]:
+    """Add precision@top-20% per group; undefined values become null, never 0."""
+    eligible_groups = rows[~rows['small_sample']].groupby('slice').size()
+    groups = rows.to_dict(orient='records')
+    for group in groups:
+        column = str(group['slice'])
+        mask = frame[column].astype('string').fillna('__MISSING__').eq(group['group']).to_numpy()
+        in_budget = mask & alerted
+        count = int(in_budget.sum())
+        group['alerted_count_top_20_pct'] = count
+        group['precision_at_top_20_pct'] = float(y_true[in_budget].mean()) if count else None
+        if not group['positive_count']:
+            group['recall'] = group['false_negative_rate'] = None
+        if column not in eligible_groups:
+            group['eligible_fnr_gap'] = None
+    return groups
 
 
 # ---- 6. regression_vs_baseline ----------------------------------------------

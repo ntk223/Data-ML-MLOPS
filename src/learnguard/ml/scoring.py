@@ -25,8 +25,8 @@ from typing import Sequence
 import numpy as np
 import pandas as pd
 
-from learnguard.data.features import KEYS
-from learnguard.data.loading import SPLITS, load_snapshot_partitions
+from learnguard.data.features import DISPLAY_FACT_COLUMNS, KEYS
+from learnguard.data.loading import SPLITS, load_display_facts, load_snapshot_partitions
 from learnguard.ml.contracts import (
     PREDICTION_BATCH_SCHEMA_VERSION,
     PredictionBatchExporter,
@@ -168,7 +168,10 @@ class BatchScorer:
             probabilities = model.predict_positive_proba(prepared.X)
             insufficient = prepared.X["insufficient_data"].to_numpy(dtype=bool)
             # Cột thống kê GỐC (chưa transform) — đi thẳng vào features_json.
-            stats_frame = prepared.X.loc[:, STATS_FEATURE_COLUMNS]
+            stats_frame = pd.concat([
+                prepared.X.loc[:, STATS_FEATURE_COLUMNS],
+                load_display_facts(snapshot_path, snapshot_splits.snapshot_version, prepared.keys),
+            ], axis=1)
             modules = prepared.keys["code_module"].tolist()
             presentations = prepared.keys["code_presentation"].tolist()
             students = prepared.keys["id_student"].tolist()
@@ -542,7 +545,8 @@ def _features_json_values(row: "pd.Series") -> dict[str, float | None]:
     predictions_store; số được chuẩn về float Python gốc (parquet/JSON an toàn).
     """
     values: dict[str, float | None] = {}
-    for name in STATS_FEATURE_COLUMNS:
+    display = [name for name in DISPLAY_FACT_COLUMNS if name in row.index]
+    for name in (*STATS_FEATURE_COLUMNS, *display):
         value = row[name]
         if value is None or pd.isna(value):
             values[name] = None

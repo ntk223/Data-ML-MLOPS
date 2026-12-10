@@ -323,3 +323,34 @@ hoặc quyết định split mới được trưởng nhóm phê duyệt.
 - [ ] `holdout_access_policy=forbidden_prior_consumed`.
 - [ ] Random Forest B vẫn là `validation_release_candidate`.
 - [ ] Không ghi PostgreSQL và không truy cập holdout.
+
+---
+
+## 12. Làm mới scorecard của release đang chạy (không train)
+
+```bash
+LEARNGUARD_PG_DSN="<dsn>" learnguard evaluate release \
+  --artifacts-dir artifacts --evaluations-dir "<EVALUATIONS_DIR>"
+```
+
+Lệnh đọc `artifacts/model-releases/active_release.json` và chạy các gate data, ML,
+LLM đã có. Không train, không đổi model/release, không đọc dòng `holdout`.
+
+| Card | Đầu vào | Bỏ qua (`SKIPPED`) khi |
+|---|---|---|
+| data | `serving/scoring/snapshot.parquet` + ledger nếu `serving/model` trỏ đúng model đang chạy, ngược lại snapshot train của release; drift so với snapshot train | không có release, không có snapshot kèm ledger |
+| ml | `release_dir` (verify lại hash) + snapshot train, split `validation`; XGBoost so với `rollback_release` | không có release, thiếu file |
+| llm | PostgreSQL (chỉ đọc): `--pg-dsn` hoặc `LEARNGUARD_PG_DSN` | không có DSN, store không có dữ liệu |
+
+Tùy chọn: `--run-id` (mặc định `eval-release-<giờ UTC>`), `--min-roc-auc` (0.70),
+`--limit` (5000), `--judge-sample` (0; lớn hơn 0 sẽ gọi LLM judge bên ngoài).
+Không có `--evaluations-dir` thì ghi vào `artifacts/evaluations/`. Kết quả ghi atomic
+vào `<EVALUATIONS_DIR>/<run-id>/`; không có card nào thì không ghi gì.
+
+Exit code: `0` đã publish hoặc không có gì để publish (check `FAIL` hoặc bị bỏ qua
+không làm đổi exit code, xem trong scorecard); `1` có card tính lỗi (verify release
+thất bại, không kết nối được PostgreSQL...), các card còn lại vẫn được publish;
+`2` lỗi lệnh (tham số, pointer hỏng, trùng `run-id`, không ghi được).
+
+Đường dẫn trong pointer là tuyệt đối: chạy trong cùng mount với lúc promote (container
+`ml-worker`). Card behavioral vẫn do `deploy/ml/behavioral_gate.py` của platform tạo.

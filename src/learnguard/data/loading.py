@@ -20,8 +20,11 @@ from typing import Sequence
 import pandas as pd
 
 from learnguard.data.features import (
+    DISPLAY_FACT_COLUMNS,
     FEATURE_CATALOG,
+    KEYS,
     STATIC_FEATURES,
+    display_facts_path,
 )
 
 SPLITS: tuple[str, ...] = ("train", "validation", "holdout")
@@ -123,6 +126,29 @@ def load_snapshot_partitions(
             for name in names
         },
     )
+
+
+def load_display_facts(
+    snapshot_path: Path | str, snapshot_version: str, keys: pd.DataFrame
+) -> pd.DataFrame:
+    """Display-only facts aligned row by row with `keys`.
+
+    Returns no columns when the sidecar is absent or belongs to another
+    snapshot version, so scoring never depends on it.
+    """
+    none = pd.DataFrame(index=keys.index)
+    path = display_facts_path(snapshot_path)
+    if not path.is_file():
+        return none
+    facts = pd.read_parquet(path)
+    facts = facts[facts["snapshot_version"] == snapshot_version]
+    if facts.empty:
+        return none
+    joined = keys[list(KEYS)].merge(
+        facts[list(KEYS) + list(DISPLAY_FACT_COLUMNS)],
+        on=list(KEYS), how="left", validate="many_to_one",
+    )
+    return joined[list(DISPLAY_FACT_COLUMNS)].set_axis(keys.index, axis=0)
 
 
 def load_snapshot_splits(snapshot_path: Path | str) -> SnapshotSplits:
