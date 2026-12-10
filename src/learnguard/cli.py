@@ -169,6 +169,33 @@ def build_parser() -> argparse.ArgumentParser:
     verify_release.add_argument("--release-artifact-dir", type=Path, required=True)
     verify_release.add_argument("--snapshot", type=Path, required=True)
 
+    analysis = commands.add_parser(
+        "analyze-validation",
+        help="week-4 false negatives on validation; --challenger is opt-in",
+    )
+    analysis.add_argument("--snapshot", type=Path, required=True)
+    analysis.add_argument("--model-artifact-dir", type=Path, required=True)
+    analysis.add_argument("--preprocessing-artifact-dir", type=Path, required=True)
+    analysis.add_argument("--artifacts-dir", type=Path, default=Path("artifacts"))
+    analysis.add_argument("--run-id", required=True)
+    analysis.add_argument(
+        "--challenger", action="store_true",
+        help="also fit a calibrated HistGradientBoosting challenger (report only)",
+    )
+
+    trajectory = commands.add_parser(
+        "trajectory", help="risk at days 13/27/41/55, one model per cutoff",
+    )
+    trajectory.add_argument("--processed-dir", type=Path, required=True)
+    trajectory.add_argument("--artifacts-dir", type=Path, default=Path("artifacts"))
+    trajectory.add_argument("--run-id", required=True)
+    trajectory.add_argument(
+        "--day27-predictions", type=Path,
+        help="published day-27 predictions.parquet to copy into the day-27 point",
+    )
+    trajectory.add_argument("--pg-dsn", help="default: LEARNGUARD_PG_DSN")
+    trajectory.add_argument("--pg-table", default="ml_risk_trajectory")
+
     # ---- evaluate: evaluation gates cấp 1 (scorecard eval-report.v1) --------
     evaluate = root.add_parser(
         "evaluate", help="evaluation gates publishing eval-report.v1 scorecards",
@@ -275,7 +302,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="pass-through LLM gate: base URL OpenAI-compatible cho provider "
              "openai (falls back to env JUDGE_BASE_URL)",
     )
-    for command_parser in (eval_data, eval_ml, eval_llm, eval_all):
+    eval_release = eval_commands.add_parser(
+        "release",
+        help="data, ML and LLM scorecards of the active release, without training",
+    )
+    eval_release.add_argument("--artifacts-dir", type=Path, default=Path("artifacts"))
+    eval_release.add_argument("--run-id", default=None)
+    eval_release.add_argument(
+        "--pg-dsn", default=None,
+        help="PostgreSQL DSN for the LLM card (falls back to LEARNGUARD_PG_DSN)",
+    )
+    eval_release.add_argument("--min-roc-auc", type=float, default=0.70)
+    eval_release.add_argument("--limit", type=int, default=5000)
+    eval_release.add_argument(
+        "--judge-sample", type=int, default=0,
+        help="briefs graded by the LLM judge (default: 0, no external API call)",
+    )
+    for command_parser in (eval_data, eval_ml, eval_llm, eval_all, eval_release):
         command_parser.add_argument('--evaluations-dir', type=Path, default=None,
                                     help='explicit output directory for published scorecards')
     return parser
@@ -329,6 +372,31 @@ def _write_predictions_to_store(report: object, args: argparse.Namespace) -> Non
         )
     report.database_write = "ok"
     report.database_rows = stored
+
+
+def _run_trajectory(args: argparse.Namespace) -> dict[str, object]:
+    """Publish trajectory files, then upsert them when a DSN is configured."""
+    import os
+
+    import pandas as pd
+
+    from learnguard.ml.trajectory import TrajectoryStore, run_trajectory
+
+    report = run_trajectory(
+        args.processed_dir, args.artifacts_dir, args.run_id,
+        day27_predictions=args.day27_predictions,
+    )
+    payload: dict[str, object] = dict(asdict(report))
+    dsn = args.pg_dsn or os.environ.get("LEARNGUARD_PG_DSN", "")
+    if dsn:
+        store = TrajectoryStore(dsn, table=args.pg_table)
+        try:
+            store.ensure_schema()
+            payload["database_rows"] = store.write(pd.read_parquet(report.rows_path))
+        finally:
+            store.close()
+        payload["database_write"] = "ok"
+    return payload
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -447,6 +515,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.promotion_decision, args.ml_gate_artifact_dir,
                 args.rollback_release_artifact_dir,
             )
+        elif args.command == "analyze-validation":
+            from learnguard.ml.validation_analysis import run_validation_analysis
+            path = run_validation_analysis(
+                args.model_artifact_dir, args.preprocessing_artifact_dir,
+                args.snapshot, args.artifacts_dir, args.run_id,
+                with_challenger=args.challenger,
+            )
+            result = {"status": "ok", "report_path": str(path)}
+        elif args.command == "trajectory":
+            result = _run_trajectory(args)
         elif args.command == "verify-release":
             from learnguard.ml.release import load_and_verify_model_release
             release = load_and_verify_model_release(
@@ -497,6 +575,8 @@ def _run_evaluate(args: argparse.Namespace) -> int:
     )
 
     command = args.eval_command
+    if command == "release":
+        return _run_evaluate_release(args)
     run_id = args.run_id or _default_eval_run_id(f"eval-{command}")
     if command == "data":
         scorecards = [run_data_gate(args.snapshot, args.baseline_snapshot, run_id)]
@@ -555,6 +635,30 @@ def _run_evaluate(args: argparse.Namespace) -> int:
     )
     print(f"evaluation_run_dir: {run_dir}")
     return evaluate_exit_code(scorecards)
+
+
+def _run_evaluate_release(args: argparse.Namespace) -> int:
+    """Exit 0 even when checks FAIL or cards are skipped; 1 when a card could not be computed."""
+    from learnguard.evaluation.release_scorecards import publish_release_scorecards
+    from learnguard.evaluation.scorecard import format_summary
+
+    result = publish_release_scorecards(
+        args.artifacts_dir,
+        args.run_id or _default_eval_run_id("eval-release"),
+        evaluations_dir=args.evaluations_dir,
+        pg_dsn=args.pg_dsn,
+        min_roc_auc=args.min_roc_auc,
+        limit=args.limit,
+        judge_sample=args.judge_sample,
+    )
+    for card in result.scorecards:
+        print(format_summary(card))
+    for subject, reason in result.skipped.items():
+        print(f"SKIPPED {subject}: {reason}")
+    for subject, error in result.errors.items():
+        print(f"ERROR {subject}: {error}", file=sys.stderr)
+    print(f"evaluation_run_dir: {result.run_dir or 'none (nothing to publish)'}")
+    return 1 if result.errors else 0
 
 
 def run_pipeline_command(data_dir: Path, artifacts_dir: Path, cutoff_day: int) -> int:

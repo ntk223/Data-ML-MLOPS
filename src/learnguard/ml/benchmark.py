@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
+from collections.abc import Sequence
 
 import joblib
 import numpy as np
@@ -41,6 +42,7 @@ from learnguard.ml.training import LOGISTIC_BASELINE_PARAMS
 from learnguard.ml.xgboost_training import (
     LEGACY_XGBOOST_BASELINE_PARAMS,
     XGBOOST_PRODUCTION_PARAMS,
+    xgboost_production_params,
 )
 
 BENCHMARK_SCHEMA_VERSION = "model-benchmark.v2"
@@ -61,7 +63,9 @@ class BenchmarkReport:
     holdout_report_path: Path | None
 
 
-def _candidate_models(*, include_xgboost: bool = True) -> list[tuple[str, object]]:
+def _candidate_models(
+    *, include_xgboost: bool = True, feature_names: Sequence[str] | None = None,
+) -> list[tuple[str, object]]:
     """Return bounded candidates; XGBoost is validation-only by policy."""
     candidates: list[tuple[str, object]] = [
         ("dummy_prior", DummyClassifier(strategy="prior", random_state=42)),
@@ -111,7 +115,10 @@ def _candidate_models(*, include_xgboost: bool = True) -> list[tuple[str, object
                 "colsample_bytree": 1.0, "reg_lambda": 2.0,
             })),
             ("xgboost_baseline", XGBClassifier(**LEGACY_XGBOOST_BASELINE_PARAMS)),
-            ("xgboost_regularized", XGBClassifier(**XGBOOST_PRODUCTION_PARAMS)),
+            ("xgboost_regularized", XGBClassifier(**(
+                XGBOOST_PRODUCTION_PARAMS if feature_names is None
+                else xgboost_production_params(feature_names)
+            ))),
         ])
     return candidates
 
@@ -239,6 +246,7 @@ def run_benchmark(snapshot_path: Path | str, preprocessing_artifact_dir: Path | 
     targets = {name: item.y.to_numpy(dtype=np.int64) for name, item in prepared.items()}
     candidate_models = _candidate_models(
         include_xgboost=evaluation_scope == "validation_only",
+        feature_names=preprocessor.feature_names,
     )
 
     target.parent.mkdir(parents=True, exist_ok=True)

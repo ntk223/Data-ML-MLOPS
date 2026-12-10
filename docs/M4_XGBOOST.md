@@ -10,6 +10,36 @@ The contract uses 400 trees, learning rate 0.03, depth 5, child weight 10,
 subsample/column sample 0.8, gamma 0.1, alpha 0.05, lambda 5,
 `scale_pos_weight=1`, `tree_method=hist`, CPU, seed 42 and one thread.
 
+## Monotone constraints (`xgboost-model-v3`)
+
+Risk must not fall when engagement or score falls. The contract constrains the
+prediction to be non-increasing in `clicks__n_clicks_before_cutoff`,
+`numeric__click_trend_w3_w4` and `score__avg_score_submitted`. New runs publish
+versions with the `xgb-v3` prefix. Existing `xgboost-model-v2` artifacts still
+load with their own (unconstrained) contract; they are not trained any more.
+
+Real OULAD, snapshot `snapshot-v1:cutoff27:35de8103:39e10cfa`, validation 2014B
+(6,510 students), same split for all three models:
+
+| metric | Logistic | XGBoost v2 | XGBoost v3 |
+|---|---|---|---|
+| ROC-AUC | 0.7064 | 0.7268 | 0.7261 |
+| PR-AUC | 0.6962 | 0.7203 | 0.7187 |
+| Brier score | 0.2332 | 0.2206 | 0.2206 |
+| ECE | 0.1239 | 0.0905 | 0.0873 |
+| precision at top 20% | 0.7573 | 0.7919 | 0.7919 |
+| recall at top 20% | 0.3127 | 0.3270 | 0.3270 |
+
+The platform behavioral gate (`deploy/ml/behavioral_gate.py`, thresholds
+unchanged) passes for v3: `directional_clicks_monotonicity` compliance 1.0 (v2:
+0.7752, fail) and the score check 1.0. Logistic passes too. In the ML gate, v3
+passes the regression check against Logistic; the validation-metric and
+fairness checks warn for all three models (maximum false negative rate gap:
+0.637, 0.530, 0.549).
+
+This is validation evidence only. It does not change the champion: that still
+needs the release gate and a production approval.
+
 ## End-to-end commands
 
 ```bash

@@ -13,6 +13,7 @@ Exit code do CLI quyết định: 0 khi không check nào FAIL, 1 khi ≥1 FAIL
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import uuid
@@ -20,6 +21,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from learnguard.evaluation.model_report import (
+    REPORT_FILENAME,
+    build_model_evaluation_report,
+)
 from learnguard.ml.preprocessing import _file_hash, _validate_run_id
 
 EVAL_SCHEMA_VERSION = "eval-report.v1"
@@ -147,6 +152,15 @@ def publish_evaluation_run(
                 json.dumps(card.to_dict(), indent=2, ensure_ascii=False) + "\n"
             )
             files[path.name] = _file_hash(path)
+        reports: dict[str, str] = {}
+        for card in scorecards:
+            report = build_model_evaluation_report(card.to_dict())
+            if report is not None:
+                path = staging / REPORT_FILENAME
+                path.write_text(json.dumps(
+                    report, indent=2, ensure_ascii=False, allow_nan=False,
+                ) + "\n")
+                reports[path.name] = _file_hash(path)
         manifest = {
             "schema_version": EVAL_SCHEMA_VERSION,
             "run_id": run_id,
@@ -154,6 +168,8 @@ def publish_evaluation_run(
             "scorecards": files,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
+        if reports:
+            manifest["reports"] = reports
         manifest_path = staging / MANIFEST_FILENAME
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         worst = max((card.worst_status() for card in scorecards), key=lambda s: ("pass", "skipped", "warn", "fail").index(s))
@@ -201,9 +217,10 @@ def _jsonable(value: object) -> object:
     if isinstance(value, (bool, int, str)) or value is None:
         return value
     if isinstance(value, float):
-        return value
+        # NaN (a slice too small to measure) is not JSON; publish it as null.
+        return value if math.isfinite(value) else None
     # numpy scalar / numpy bool: quy về python gốc qua item() khi được.
     item = getattr(value, "item", None)
     if callable(item):
-        return item()
+        return _jsonable(item())
     return str(value)

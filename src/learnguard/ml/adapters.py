@@ -26,6 +26,7 @@ from learnguard.ml.training import (
 )
 from learnguard.ml.xgboost_training import (
     LEGACY_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
+    UNCONSTRAINED_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
     XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
     XGBOOST_MODEL_TYPE,
     LoadedXGBoostModel,
@@ -260,6 +261,7 @@ def load_xgboost_scoring_model(
 ) -> XGBoostScoringModel:
     if manifest.get("schema_version") not in {
         LEGACY_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
+        UNCONSTRAINED_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
         XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
     }:
         raise ValueError(f"unsupported_model_schema_version:{manifest.get('schema_version')}")
@@ -286,5 +288,6 @@ SUPPORTED_MODEL_SCHEMAS = {
     LEGACY_MODEL_ARTIFACT_SCHEMA_VERSION,
     MODEL_ARTIFACT_SCHEMA_VERSION,
     LEGACY_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
+    UNCONSTRAINED_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
     XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
 }

@@ -12,8 +12,9 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import pandas as pd
 
-from learnguard.data.loading import load_snapshot_partitions
+from learnguard.data.loading import load_display_facts, load_snapshot_partitions
 from learnguard.ml.model_interface import load_scoring_model
 from learnguard.ml.preprocessing import _prepare_split
 from learnguard.ml.scoring import (
@@ -62,6 +63,10 @@ def score_one(request: dict, *, snapshot: str, model_dir: str, preprocessing_dir
         _top_signals(explanations.feature_names, explanations.values[0])
         if explanations is not None else model.explain(matrix[0])
     )]
+    stats = pd.concat([
+        prepared.X.loc[:, STATS_FEATURE_COLUMNS],
+        load_display_facts(snapshot, partitions.snapshot_version, prepared.keys),
+    ], axis=1)
     return {
         **{key: request[key] for key in ('code_module', 'code_presentation', 'student_key', 'split')},
         'risk_score': score, 'predicted_label': None if status == PredictionStatus.INSUFFICIENT_DATA else int(score >= threshold),
@@ -69,7 +74,7 @@ def score_one(request: dict, *, snapshot: str, model_dir: str, preprocessing_dir
         'status': status.value, 'review_reason': _REVIEW_REASONS[status],
         'model_version': model.version, 'snapshot_version': partitions.snapshot_version,
         'cutoff_day': 27, 'top_signals_json': json.dumps(signals, ensure_ascii=False),
-        'features_json': json.dumps(_features_json_values(prepared.X.loc[:, STATS_FEATURE_COLUMNS].iloc[0]), allow_nan=False),
+        'features_json': json.dumps(_features_json_values(stats.iloc[0]), allow_nan=False),
     }
 
 
