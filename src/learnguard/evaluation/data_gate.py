@@ -62,11 +62,16 @@ def run_data_gate(
     snapshot_path: Path | str,
     baseline_snapshot_path: Path | str | None,
     run_id: str,
+    include_holdout: bool = True,
 ) -> Scorecard:
-    """Chạy 7 check data gate và trả về `Scorecard` subject="data"."""
+    """Chạy 7 check data gate và trả về `Scorecard` subject="data".
+
+    `include_holdout=False` never reads holdout rows, from either snapshot.
+    """
     run_id = _validate_run_id(run_id)
     snapshot_path = Path(snapshot_path)
-    frame = pd.read_parquet(snapshot_path)
+    filters = None if include_holdout else [("split", "!=", "holdout")]
+    frame = pd.read_parquet(snapshot_path, filters=filters)
     card = Scorecard(
         run_id=run_id,
         subject="data",
@@ -79,13 +84,15 @@ def run_data_gate(
             ),
         },
     )
+    if not include_holdout:
+        card.inputs["excluded_split"] = "holdout"
     card.add(_check_snapshot_schema(frame))
     card.add(_check_ledger_consistency(snapshot_path))
     card.add(_check_split_integrity(frame))
     card.add(_check_label_balance(frame))
     card.add(_check_missing_rate(frame))
     card.add(_check_duplicate_keys(frame))
-    card.add(_check_drift_vs_baseline(frame, baseline_snapshot_path))
+    card.add(_check_drift_vs_baseline(frame, baseline_snapshot_path, filters))
     return card
 
 
@@ -337,7 +344,9 @@ def _check_duplicate_keys(frame: pd.DataFrame) -> GateCheck:
 # ---- 7. drift_vs_baseline ----------------------------------------------------
 
 def _check_drift_vs_baseline(
-    frame: pd.DataFrame, baseline_snapshot_path: Path | str | None,
+    frame: pd.DataFrame,
+    baseline_snapshot_path: Path | str | None,
+    filters: list[tuple[str, str, str]] | None = None,
 ) -> GateCheck:
     if baseline_snapshot_path is None:
         return GateCheck(
@@ -345,7 +354,7 @@ def _check_drift_vs_baseline(
             "skipped", {"reason": "no_baseline_snapshot"}, None,
             "Không truyền --baseline-snapshot → bỏ qua check drift",
         )
-    baseline = pd.read_parquet(Path(baseline_snapshot_path))
+    baseline = pd.read_parquet(Path(baseline_snapshot_path), filters=filters)
     current_validation = frame[frame["split"] == "validation"]
     baseline_validation = baseline[baseline["split"] == "validation"]
     observed: dict[str, object] = {

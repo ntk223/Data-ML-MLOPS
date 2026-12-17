@@ -30,12 +30,15 @@ from learnguard.ml.xgboost_training import (
     LEGACY_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
     XGBOOST_PRODUCTION_CANDIDATE,
     XGBOOST_PRODUCTION_PARAMS,
+    UNCONSTRAINED_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
     XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
     XGBOOST_MODEL_TYPE,
+    XGBOOST_MONOTONE_CONSTRAINTS,
     load_xgboost_model_artifact,
     train_xgboost_model,
     verify_xgboost_model_artifact,
     xgboost_model_contract_hash,
+    xgboost_production_params,
 )
 from learnguard.data.loading import load_snapshot_partitions
 from tests.test_preprocessing import preprocessing_run
@@ -68,6 +71,45 @@ def test_fixed_xgboost_contract_is_cpu_only():
         "random_state": 42, "n_jobs": 1, "verbosity": 0,
     }
     assert len(xgboost_model_contract_hash()) == 64
+
+
+def test_xgboost_monotone_constraints_follow_the_feature_order():
+    names = ("score__avg_score_submitted", "other", "numeric__click_trend_w3_w4",
+             "clicks__n_clicks_before_cutoff")
+    params = xgboost_production_params(names)
+    assert params["monotone_constraints"] == (-1, 0, -1, -1)
+    assert {key: value for key, value in params.items()
+            if key != "monotone_constraints"} == XGBOOST_PRODUCTION_PARAMS
+    with pytest.raises(ValueError, match="xgboost_monotone_feature_missing"):
+        xgboost_production_params(names[1:])
+
+
+def test_xgboost_risk_never_drops_when_activity_or_score_drops(xgboost_run):
+    _, snapshot, preprocessor, result = xgboost_run
+    manifest = json.loads((result.artifact_dir / "model.manifest.json").read_text())
+    assert manifest["estimator_parameters"]["monotone_constraints"] == [
+        XGBOOST_MONOTONE_CONSTRAINTS.get(name, 0)
+        for name in manifest["output_feature_names"]
+    ]
+    model = load_scoring_model(result.artifact_dir, snapshot, preprocessor.artifact_dir)
+    selected = load_snapshot_partitions(snapshot, ("validation",))
+    X = _prepare_split("validation", selected.frame("validation")).X
+    base = model.predict_positive_proba(X)
+    for column, drop in (("n_clicks_before_cutoff", 40), ("click_trend_w3_w4", 25),
+                         ("avg_score_submitted", 25)):
+        changed = X.copy()
+        changed[column] = changed[column] - drop
+        if column != "click_trend_w3_w4":
+            changed[column] = changed[column].clip(lower=0)
+        assert (model.predict_positive_proba(changed) >= base).all(), column
+
+
+def test_previous_xgboost_schema_keeps_its_own_contract():
+    assert UNCONSTRAINED_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION == "xgboost-model-v2"
+    assert UNCONSTRAINED_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION in SUPPORTED_MODEL_SCHEMAS
+    assert xgboost_model_contract_hash(
+        schema=UNCONSTRAINED_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION
+    ) != xgboost_model_contract_hash()
 
 
 def test_xgboost_train_verify_and_factory_round_trip(xgboost_run):
@@ -175,7 +217,7 @@ def test_xgboost_scoring_preserves_prediction_batch_v1(xgboost_run, tmp_path):
     assert manifest.schema_version == "prediction-batch.v1"
     predictions = pd.read_parquet(report.output_path)
     assert "id_student" not in predictions
-    assert predictions["model_version"].str.startswith("xgb-v2:").all()
+    assert predictions["model_version"].str.startswith("xgb-v3:").all()
     assert report.database_write_allowed is False
     with pytest.raises(ValueError, match="prediction_store_candidate_release_forbidden"):
         _write_predictions_to_store(report, Namespace(

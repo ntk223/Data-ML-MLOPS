@@ -14,6 +14,7 @@ from sklearn.metrics import (
 ECE_BINS = 10
 MIN_SLICE_ROWS = 50
 MIN_SLICE_POSITIVES = 20
+WORKLOAD_PERCENTS = (10, 20, 30)
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,43 @@ def _top_k(y_true: np.ndarray, scores: np.ndarray, keys: pd.DataFrame,
     found = int(y_true[ordered].sum())
     positives = int(y_true.sum())
     return found / positives if positives else 0.0, found / count if count else 0.0, count
+
+
+def workload_curve(y_true: np.ndarray, scores: np.ndarray, keys: pd.DataFrame,
+                   percents: tuple[int, ...] = WORKLOAD_PERCENTS) -> list[dict[str, object]]:
+    """Precision / recall / FPR when advisors review the top-K% (same ranking as top-K metrics)."""
+    y = np.asarray(y_true, dtype=np.int64)
+    probability = np.asarray(scores, dtype=np.float64)
+    positives = int(y.sum())
+    negatives = len(y) - positives
+    curve: list[dict[str, object]] = []
+    for percent in percents:
+        recall, precision, count = _top_k(y, probability, keys, percent / 100)
+        false_positives = count - round(precision * count)
+        curve.append({
+            "k_percent": percent, "alerted_count": count,
+            "precision": precision if count else None,
+            "recall": recall if positives else None,
+            "false_positive_rate": false_positives / negatives if negatives else None,
+        })
+    return curve
+
+
+def calibration_bins(y_true: np.ndarray, scores: np.ndarray,
+                     bins: int = ECE_BINS) -> list[dict[str, object]]:
+    """Reliability-diagram points using the same bins as ECE; empty bins are null."""
+    edges = np.linspace(0.0, 1.0, bins + 1)
+    indices = np.minimum(np.digitize(scores, edges[1:-1], right=False), bins - 1)
+    result: list[dict[str, object]] = []
+    for index in range(bins):
+        mask = indices == index
+        count = int(mask.sum())
+        result.append({
+            "lower": float(edges[index]), "upper": float(edges[index + 1]), "count": count,
+            "mean_score": float(scores[mask].mean()) if count else None,
+            "observed_rate": float(y_true[mask].mean()) if count else None,
+        })
+    return result
 
 
 def binary_metrics(y_true: np.ndarray, scores: np.ndarray, keys: pd.DataFrame,

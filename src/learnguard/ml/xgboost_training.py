@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping
+from collections.abc import Mapping, Sequence
 
 import joblib
 import numpy as np
@@ -38,8 +38,10 @@ from learnguard.ml.training import (
 )
 
 LEGACY_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION = "xgboost-model-v1"
-XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION = "xgboost-model-v2"
-XGBOOST_MODEL_SEMANTIC_VERSION_PREFIX = "xgb-v2"
+# v2 is the unconstrained estimator: still loadable, never trained again.
+UNCONSTRAINED_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION = "xgboost-model-v2"
+XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION = "xgboost-model-v3"
+XGBOOST_MODEL_SEMANTIC_VERSION_PREFIX = "xgb-v3"
 XGBOOST_MODEL_TYPE = "xgboost.sklearn.XGBClassifier"
 XGBOOST_MODEL_FILENAME = "model.ubj"
 XGBOOST_SHAP_BACKGROUND_ROWS = 128
@@ -79,6 +81,29 @@ XGBOOST_PRODUCTION_PARAMS: dict[str, object] = {
     "reg_alpha": 0.05,
     "reg_lambda": 5.0,
 }
+
+# Directional expectations of the behavioral gate, by preprocessor output
+# feature: risk must not fall when activity or submitted scores fall (-1). The
+# transforms of these three features are increasing, so the sign carries over.
+XGBOOST_MONOTONE_CONSTRAINTS: dict[str, int] = {
+    "clicks__n_clicks_before_cutoff": -1,
+    "numeric__click_trend_w3_w4": -1,
+    "score__avg_score_submitted": -1,
+}
+
+
+def xgboost_production_params(feature_names: Sequence[str]) -> dict[str, object]:
+    """Production params with the constraints placed in the matrix column order."""
+    missing = sorted(set(XGBOOST_MONOTONE_CONSTRAINTS) - set(feature_names))
+    if missing:
+        raise ValueError(f"xgboost_monotone_feature_missing:{','.join(missing)}")
+    return {
+        **XGBOOST_PRODUCTION_PARAMS,
+        "monotone_constraints": tuple(
+            XGBOOST_MONOTONE_CONSTRAINTS.get(name, 0) for name in feature_names
+        ),
+    }
+
 
 # Kept as a source-compatible alias for callers that imported the old name.
 XGBOOST_BASELINE_PARAMS = LEGACY_XGBOOST_BASELINE_PARAMS
@@ -159,7 +184,12 @@ def xgboost_model_contract_hash(
     schema: str = XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
     params: Mapping[str, object] = XGBOOST_PRODUCTION_PARAMS,
 ) -> str:
+    constraints = (
+        {"monotone_constraints_by_feature": XGBOOST_MONOTONE_CONSTRAINTS}
+        if schema == XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION else {}
+    )
     return _canonical_hash({
+        **constraints,
         "schema": schema,
         "model": XGBOOST_MODEL_TYPE,
         "params": _resolved_estimator_params(params),
@@ -224,7 +254,8 @@ def train_xgboost_model(
     staging = target.parent / f".{run_id}.staging-{uuid.uuid4().hex}"
     staging.mkdir()
     try:
-        model = XGBClassifier(**XGBOOST_PRODUCTION_PARAMS)
+        params = xgboost_production_params(train.feature_names)
+        model = XGBClassifier(**params)
         started = time.perf_counter()
         with threadpool_limits(limits=1):
             model.fit(train.X, train.y)
@@ -245,7 +276,7 @@ def train_xgboost_model(
         model.save_model(artifact)
         np.savez_compressed(background_path, values=_background(train.X))
 
-        reloaded = XGBClassifier(**XGBOOST_PRODUCTION_PARAMS)
+        reloaded = XGBClassifier(**params)
         reloaded.load_model(artifact)
         if not np.array_equal(probabilities, _probabilities(reloaded, train.X)):
             raise ValueError("xgboost_reload_probability_mismatch")
@@ -362,6 +393,7 @@ def load_xgboost_model_artifact(
     schema = manifest.get("schema_version")
     if schema not in {
         LEGACY_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
+        UNCONSTRAINED_XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
         XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION,
     }:
         raise ValueError(f"unsupported_model_schema_version:{manifest.get('schema_version')}")
@@ -398,6 +430,8 @@ def load_xgboost_model_artifact(
     }
     if any(manifest.get(key) != value for key, value in expected_provenance.items()):
         raise ValueError("xgboost_model_provenance_mismatch")
+    if schema == XGBOOST_MODEL_ARTIFACT_SCHEMA_VERSION:
+        params = xgboost_production_params(train.feature_names)
     model = XGBClassifier(**params)
     model.load_model(artifact)
     state = _state(model, train)
